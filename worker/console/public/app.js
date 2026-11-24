@@ -1,6 +1,7 @@
 import { initInstaller } from "./assets/installer.js";
 import { renderDailyCard, formatTokens, toolLabel, SERIES_COLORS } from "./assets/daily-card.js";
 import { filterBreakdown } from "./breakdown.js";
+import { buildWeekView, intensity } from "./week.js";
 
 const DAY_MS = 86_400_000;
 const RANGE_DAYS = { week: 7, month: 30, year: 371 };
@@ -61,15 +62,6 @@ function entityLabel(entity, group = state.group) {
 	return group === "clients" ? toolLabel(entity.key) : entity.label;
 }
 
-function intensity(tokens, max) {
-	if (tokens <= 0 || max <= 0) return 0;
-	const r = tokens / max;
-	if (r >= 0.75) return 4;
-	if (r >= 0.5) return 3;
-	if (r >= 0.25) return 2;
-	return 1;
-}
-
 async function fetchJSON(path, options) {
 	const res = await fetch(path, options);
 	if (!res.ok) {
@@ -125,6 +117,18 @@ function heatmapDaysMap() {
 		}
 	}
 	return merged;
+}
+
+function scopeWindowTokens(start, end) {
+	let total = 0;
+	for (const entity of currentEntities()) {
+		if (state.selected !== "all" && entity.key !== state.selected) continue;
+		for (const day of entity.days) {
+			const t = parseKey(day.date);
+			if (t >= start && t <= end) total += day.tokens;
+		}
+	}
+	return total;
 }
 
 function globalDaysMap() {
@@ -283,6 +287,252 @@ function renderIso(calendar) {
 	svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
 }
 
+/* ── weekly view ─────────────────────────────────────── */
+
+let lastWeekAnimKey = null;
+
+function formatShare(share) {
+	const pct = share * 100;
+	if (pct <= 0) return "—";
+	if (pct < 0.1) return "<0.1%";
+	return `${pct >= 10 ? Math.round(pct) : pct.toFixed(1)}%`;
+}
+
+function formatDelta(wowDelta) {
+	const pct = wowDelta * 100;
+	if (Math.abs(pct) < 0.05) return { text: "较前 7 天 持平", cls: "week-delta" };
+	const abs = Math.abs(pct);
+	const num = abs >= 100 ? Math.round(abs) : abs.toFixed(1);
+	return pct > 0
+		? { text: `较前 7 天 +${num}%`, cls: "week-delta up" }
+		: { text: `较前 7 天 -${num}%`, cls: "week-delta down" };
+}
+
+function renderWeekView(week, animate) {
+	const root = $("#week-view");
+	root.replaceChildren();
+
+	const summary = document.createElement("div");
+	summary.className = "week-summary";
+
+	const main = document.createElement("div");
+	main.className = "week-summary-main";
+	const label = document.createElement("span");
+	label.className = "week-summary-label";
+	label.textContent = "近 7 天总计";
+	const total = document.createElement("span");
+	total.className = "week-summary-total";
+	total.textContent = `${fmtTokens(week.totalTokens)} tokens`;
+	total.title = `${fmtTokens(week.totalTokens)} tokens`;
+	main.append(label, total);
+
+	if (week.wowDelta !== null) {
+		const { text, cls } = formatDelta(week.wowDelta);
+		const delta = document.createElement("span");
+		delta.className = cls;
+		delta.textContent = text;
+		delta.title = `前 7 天：${fmtTokens(week.prevWeekTokens)} tokens`;
+		main.append(delta);
+	}
+
+	const meta = document.createElement("div");
+	meta.className = "week-summary-meta";
+	const addMeta = (k, v, title) => {
+		const item = document.createElement("span");
+		item.append(document.createTextNode(`${k} `));
+		const strong = document.createElement("strong");
+		strong.textContent = v;
+		if (title) strong.title = title;
+		item.append(strong);
+		meta.append(item);
+	};
+	addMeta("日均", fmtTokens(week.avgTokens), `${fmtTokens(week.avgTokens)} tokens`);
+	if (week.peakDay) {
+		addMeta(
+			"峰值",
+			`${week.peakDay.weekday} · ${fmtTokens(week.peakDay.tokens)}`,
+			`${week.peakDay.date} · ${fmtTokens(week.peakDay.tokens)} tokens`,
+		);
+	}
+	addMeta("活跃", `${week.activeDays} / ${week.days.length} 天`);
+	summary.append(main, meta);
+
+	const grid = document.createElement("div");
+	grid.className = "week-grid";
+	const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+	week.days.forEach((day, index) => {
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "week-day live";
+		btn.dataset.level = String(day.level);
+		btn.dataset.date = day.date;
+		btn.dataset.tokens = String(day.tokens);
+		btn.classList.toggle("is-today", day.isToday);
+		btn.classList.toggle("is-weekend", day.isWeekend);
+		btn.classList.toggle("is-peak", day.isPeak);
+		btn.classList.toggle("is-empty", day.tokens <= 0);
+		btn.classList.toggle("selected-day", day.date === state.selectedDate);
+		btn.setAttribute("aria-pressed", String(day.date === state.selectedDate));
+		btn.setAttribute(
+			"aria-label",
+			`${day.date} ${day.weekday}: ${fmtTokens(day.tokens)} tokens${day.share > 0 ? `（占近 7 天 ${formatShare(day.share)}）` : ""}`,
+		);
+		if (animate && !reduceMotion && day.tokens > 0) {
+			btn.classList.add("animate");
+			btn.style.setProperty("--delay", `${index * 32}ms`);
+		}
+
+		const head = document.createElement("div");
+		head.className = "week-day-head";
+		const titleRow = document.createElement("div");
+		titleRow.className = "week-day-title";
+		const dow = document.createElement("span");
+		dow.className = "week-dow";
+		dow.textContent = day.weekday;
+		titleRow.append(dow);
+		if (day.isToday) {
+			const tag = document.createElement("span");
+			tag.className = "week-tag";
+			tag.textContent = "今天";
+			titleRow.append(tag);
+		}
+		const shortDate = document.createElement("span");
+		shortDate.className = "week-date";
+		shortDate.textContent = day.shortDate;
+		head.append(titleRow, shortDate);
+
+		const stage = document.createElement("div");
+		stage.className = "week-bar-stage";
+		stage.setAttribute("aria-hidden", "true");
+		if (week.avgTokens > 0) {
+			const avgLine = document.createElement("span");
+			avgLine.className = "week-avg-line";
+			avgLine.style.setProperty("--avg-ratio", week.avgRatio.toFixed(4));
+			stage.append(avgLine);
+		}
+		const bar = document.createElement("span");
+		bar.className = "week-bar";
+		bar.style.setProperty("--pct", `${(day.ratio * 100).toFixed(1)}%`);
+		stage.append(bar);
+
+		const foot = document.createElement("div");
+		foot.className = "week-day-foot";
+		const tokens = document.createElement("span");
+		tokens.className = "week-tokens";
+		tokens.textContent = day.tokens > 0 ? fmtTokens(day.tokens) : "0";
+		tokens.title = `${fmtTokens(day.tokens)} tokens`;
+		const share = document.createElement("span");
+		share.className = "week-share";
+		const shareText = document.createElement("span");
+		shareText.textContent = formatShare(day.share);
+		share.append(shareText);
+		if (day.isPeak) {
+			const peak = document.createElement("span");
+			peak.className = "week-peak-badge";
+			peak.textContent = "峰值";
+			share.append(peak);
+		}
+		foot.append(tokens, share);
+
+		btn.append(head, stage, foot);
+		grid.append(btn);
+	});
+
+	root.append(summary, grid);
+}
+
+function renderWeekIso(week) {
+	const svg = $("#iso");
+	svg.replaceChildren();
+	const ns = "http://www.w3.org/2000/svg";
+	const w = 20;
+	const d = 10;
+	const step = 68;
+	const marginX = 36;
+	const topPad = 24;
+	const maxH = 92;
+	const activeMinH = 10;
+	const minH = 3;
+	const labelPad = 36;
+	const baseY = topPad + maxH;
+
+	week.days.forEach((day, index) => {
+		const height = day.tokens > 0
+			? activeMinH + day.ratio * (maxH - activeMinH)
+			: minH;
+		const cx = marginX + w + index * step;
+		const cy = baseY;
+		const topY = cy - height;
+		const leftX = cx - w;
+		const rightX = cx + w;
+		const midY = topY + d;
+		const botTopY = topY + d * 2;
+		const midBotY = cy + d;
+		const botY = cy + d * 2;
+
+		const color = LEVELS[day.level];
+		const faces = [
+			[`${leftX},${midY} ${cx},${botTopY} ${cx},${botY} ${leftX},${midBotY}`, shade(color, 58), null],
+			[`${rightX},${midY} ${cx},${botTopY} ${cx},${botY} ${rightX},${midBotY}`, shade(color, 72), null],
+			[`${cx},${topY} ${rightX},${midY} ${cx},${botTopY} ${leftX},${midY}`, color, "top"],
+		];
+
+		const g = document.createElementNS(ns, "g");
+		g.classList.add("live");
+		g.dataset.date = day.date;
+		g.dataset.tokens = String(day.tokens);
+		g.classList.toggle("selected-day", day.date === state.selectedDate);
+		g.setAttribute("role", "button");
+		g.setAttribute("tabindex", "0");
+		g.setAttribute("aria-label", `${day.date} ${day.weekday}: ${fmtTokens(day.tokens)} tokens`);
+		g.setAttribute("aria-pressed", String(day.date === state.selectedDate));
+
+		for (const [points, fill, face] of faces) {
+			const poly = document.createElementNS(ns, "polygon");
+			poly.setAttribute("points", points);
+			poly.style.fill = fill;
+			if (face === "top") {
+				poly.setAttribute("stroke", "rgba(255, 255, 255, 0.1)");
+				poly.setAttribute("stroke-width", "0.6");
+				poly.setAttribute("vector-effect", "non-scaling-stroke");
+			}
+			g.append(poly);
+		}
+
+		if (day.tokens > 0) {
+			const val = document.createElementNS(ns, "text");
+			val.setAttribute("x", String(cx));
+			val.setAttribute("y", String(topY - 6));
+			val.setAttribute("class", "iso-value");
+			val.textContent = formatTokens(day.tokens, "compact");
+			g.append(val);
+		}
+
+		const dow = document.createElementNS(ns, "text");
+		dow.setAttribute("x", String(cx));
+		dow.setAttribute("y", String(botY + 15));
+		dow.setAttribute("class", day.isToday ? "iso-label today" : "iso-label");
+		dow.textContent = day.isToday ? "今天" : day.weekday;
+		g.append(dow);
+
+		const sub = document.createElementNS(ns, "text");
+		sub.setAttribute("x", String(cx));
+		sub.setAttribute("y", String(botY + 28));
+		sub.setAttribute("class", "iso-sublabel");
+		sub.textContent = day.shortDate;
+		g.append(sub);
+
+		svg.append(g);
+	});
+
+	const count = Math.max(1, week.days.length);
+	const width = marginX * 2 + (count - 1) * step + w * 2;
+	const height = baseY + d * 2 + labelPad;
+	svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+	svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+}
+
 /* ── tooltip ─────────────────────────────────────────── */
 
 const tooltip = () => $("#tooltip");
@@ -368,6 +618,93 @@ function renderStats() {
 	}
 }
 
+function updateChipsOverflow() {
+	const el = $("#chips");
+	const max = el.scrollWidth - el.clientWidth;
+	const scrollable = max > 1;
+	el.classList.toggle("is-scrollable", scrollable);
+	el.classList.toggle("fade-left", scrollable && el.scrollLeft > 2);
+	el.classList.toggle("fade-right", scrollable && el.scrollLeft < max - 2);
+}
+
+function bindChipsScroll() {
+	const el = $("#chips");
+	let raf = 0;
+	const updateOverflowSoon = () => {
+		if (raf) return;
+		raf = requestAnimationFrame(() => {
+			raf = 0;
+			updateChipsOverflow();
+		});
+	};
+
+	el.addEventListener("wheel", (ev) => {
+		const max = el.scrollWidth - el.clientWidth;
+		if (max <= 1) return;
+		// Keep native horizontal trackpad/shift-wheel gestures untouched.
+		if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) return;
+		if (ev.deltaY === 0) return;
+		const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? el.clientWidth : 1;
+		const delta = ev.deltaY * unit;
+		const canScroll = (delta > 0 && el.scrollLeft < max - 0.5) || (delta < 0 && el.scrollLeft > 0.5);
+		if (!canScroll) return;
+		ev.preventDefault();
+		el.scrollLeft += delta;
+		updateChipsOverflow();
+	}, { passive: false });
+
+	let drag = null;
+	let suppressClick = false;
+
+	el.addEventListener("pointerdown", (ev) => {
+		if (ev.pointerType !== "mouse" || ev.button !== 0) return;
+		if (el.scrollWidth <= el.clientWidth + 1) return;
+		drag = { id: ev.pointerId, startX: ev.clientX, startLeft: el.scrollLeft, moved: false };
+	});
+
+	el.addEventListener("pointermove", (ev) => {
+		if (!drag || ev.pointerId !== drag.id) return;
+		const dx = ev.clientX - drag.startX;
+		if (!drag.moved && Math.abs(dx) >= 5) {
+			drag.moved = true;
+			el.classList.add("is-dragging");
+			el.setPointerCapture(ev.pointerId);
+		}
+		if (drag.moved) {
+			ev.preventDefault();
+			el.scrollLeft = drag.startLeft - dx;
+			updateOverflowSoon();
+		}
+	});
+
+	const endDrag = (ev) => {
+		if (!drag || ev.pointerId !== drag.id) return;
+		if (drag.moved) {
+			suppressClick = true;
+			setTimeout(() => { suppressClick = false; }, 0);
+			el.classList.remove("is-dragging");
+			if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
+		}
+		drag = null;
+	};
+	el.addEventListener("pointerup", endDrag);
+	el.addEventListener("pointercancel", endDrag);
+
+	el.addEventListener("click", (ev) => {
+		if (!suppressClick) return;
+		suppressClick = false;
+		ev.preventDefault();
+		ev.stopPropagation();
+	}, true);
+
+	el.addEventListener("scroll", updateOverflowSoon, { passive: true });
+	if (typeof ResizeObserver !== "undefined") {
+		new ResizeObserver(updateOverflowSoon).observe(el);
+	} else {
+		addEventListener("resize", updateOverflowSoon, { passive: true });
+	}
+}
+
 function renderChips() {
 	const box = $("#chips");
 	box.replaceChildren();
@@ -394,27 +731,52 @@ function renderChips() {
 	const total = totals.reduce((acc, e) => acc + e.windowTokens, 0);
 	make("all", "全部", total, false);
 	for (const e of totals) make(e.key, entityLabel(e), e.windowTokens, state.group === "models");
+	updateChipsOverflow();
+	requestAnimationFrame(updateChipsOverflow);
 }
 
 function renderHeatmap() {
 	const daysMap = heatmapDaysMap();
-	const calendar = buildCalendar(daysMap);
-
-	const hasData = calendar.cells.some((c) => c.tokens > 0);
-	$("#heatmap-empty").classList.toggle("hidden", hasData);
-
-	renderGrid(calendar);
-	renderIso(calendar);
-
+	const isWeek = state.range === "week";
 	const fmt = (ts) => calendarKey(ts);
-	const active = calendar.cells.filter((c) => c.tokens > 0).length;
 	const entity = selectedEntity();
 	const scope = entity ? ` · ${entityLabel(entity)}` : "";
+
+	let hasData = false;
+	let active = 0;
+
+	if (isWeek) {
+		const prevWeekTokens = scopeWindowTokens(state.window.start - 7 * DAY_MS, state.window.start - DAY_MS);
+		const week = buildWeekView({
+			start: state.window.start,
+			end: state.window.end,
+			daysMap,
+			prevWeekTokens,
+			today: toKey(new Date()),
+		});
+		hasData = week.totalTokens > 0;
+		active = week.activeDays;
+		const animKey = `${state.range}:${state.group}:${state.selected}:${state.view}`;
+		const shouldAnimate = animKey !== lastWeekAnimKey;
+		lastWeekAnimKey = animKey;
+		renderWeekView(week, shouldAnimate);
+		renderWeekIso(week);
+	} else {
+		lastWeekAnimKey = null;
+		const calendar = buildCalendar(daysMap);
+		hasData = calendar.cells.some((c) => c.tokens > 0);
+		active = calendar.cells.filter((c) => c.tokens > 0).length;
+		renderGrid(calendar);
+		renderIso(calendar);
+	}
+
+	$("#heatmap-empty").classList.toggle("hidden", hasData);
 	$("#range-note").textContent = `${fmt(state.window.start)} – ${fmt(state.window.end)} · ${active} 天活跃${scope}${state.selectedDate ? ` · 已选 ${state.selectedDate}` : ""}`;
 	$("#clear-date").classList.toggle("hidden", !state.selectedDate);
 
-	$("#months").classList.toggle("hidden", !hasData);
-	$(".heatmap-row").classList.toggle("hidden", !hasData || state.view !== "2d");
+	$("#months").classList.toggle("hidden", !hasData || isWeek);
+	$(".heatmap-row").classList.toggle("hidden", !hasData || isWeek || state.view !== "2d");
+	$("#week-view").classList.toggle("hidden", !hasData || !isWeek || state.view !== "2d");
 	$("#iso-scroll").classList.toggle("hidden", !hasData || state.view !== "3d");
 }
 
@@ -554,7 +916,7 @@ function bindControls() {
 		renderBars();
 		void renderDay();
 	});
-	for (const container of [$("#grid"), $("#iso")]) {
+	for (const container of [$("#grid"), $("#week-view"), $("#iso")]) {
 		container.addEventListener("click", event => {
 			const cell = event.target.closest?.("[data-date]");
 			if (cell) selectDay(cell.dataset.date);
@@ -592,6 +954,7 @@ function bindControls() {
 		state.group = btn.dataset.group;
 		state.selected = "all";
 		activateSeg($("#group-seg"), btn);
+		$("#chips").scrollLeft = 0;
 		hideTooltip();
 		renderChips();
 		renderHeatmap();
@@ -608,11 +971,14 @@ function bindControls() {
 			c.classList.toggle("active", on);
 			c.setAttribute("aria-selected", String(on));
 		}
+		chip.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
 		hideTooltip();
 		renderHeatmap();
 		renderBars();
 		void renderDay();
 	});
+
+	bindChipsScroll();
 
 	$("#view-seg").addEventListener("click", (ev) => {
 		const btn = ev.target.closest("button[data-view]");
@@ -632,6 +998,7 @@ async function boot() {
 	bindControls();
 	initInstaller();
 	bindTooltip($("#grid"));
+	bindTooltip($("#week-view"));
 	bindTooltip($("#iso"));
 	try {
 		// One request covers all views and only the dates this UI can display.
